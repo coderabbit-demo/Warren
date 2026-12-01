@@ -1,5 +1,5 @@
 import express from 'express';
-import type { Db } from './db.js';
+import type { TransactionalDb } from './db.js';
 import type { Config } from './config.js';
 import { ProviderV1Client } from '@warren/payments-core';
 import { Ledger } from '@warren/ledger';
@@ -21,7 +21,7 @@ import { invoicesRouter } from './routes/invoices.js';
 import { merchantsRouter } from './routes/merchants.js';
 
 export interface AppDependencies {
-  db: Db;
+  db: TransactionalDb;
   config: Config;
   provider?: ProviderV1Client;
 }
@@ -43,7 +43,24 @@ export function createApp({ db, config, provider = new ProviderV1Client({ baseUr
   app.use(express.json({ limit: '64kb' }));
   app.get('/health', (_req, res) => res.json({ status: 'ok' }));
   app.use(paymentsRouter(paymentService, payments, requireAuth, withIdempotency));
-  app.use(refundsRouter(refundService, refunds, requireAuth, withIdempotency));
+  app.use(refundsRouter(refundService, refunds, requireAuth, (req, work) =>
+    db.transaction(async (tx) => {
+      const merchantId = req.auth.merchantId;
+      const paymentId = String(req.params.id);
+      const key = req.header('idempotency-key');
+      if (key) {
+        await tx.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
+          JSON.stringify(['refund-idempotency', merchantId, key]),
+        ]);
+        // Serialize full and partial refunds before reading the remaining balance.
+        await tx.query('SELECT id FROM payments WHERE id = $1 AND merchant_id = $2 FOR UPDATE', [paymentId, merchantId]);
+      }
+      return work(
+        new RefundService(new PaymentsRepository(tx), new RefundsRepository(tx), provider, new Ledger(tx)),
+        makeWithIdempotency(new IdempotencyKeysRepository(tx)),
+      );
+    }),
+  ));
   app.use(invoicesRouter(invoiceService, invoices, requireAuth));
   app.use(merchantsRouter(merchants, requireAuth));
   app.use(errorHandler);

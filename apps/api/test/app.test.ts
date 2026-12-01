@@ -2,7 +2,7 @@ import { createHmac } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
-import type { Db } from '../src/db.js';
+import type { Db, TransactionalDb } from '../src/db.js';
 import type { Config } from '../src/config.js';
 import type { ProviderV1Client } from '@warren/payments-core';
 import { createApp } from '../src/app.js';
@@ -19,7 +19,11 @@ const config: Config = {
   LOG_LEVEL: 'silent',
 };
 
-class FakeDb implements Db {
+class FakeDb implements TransactionalDb {
+  async transaction<T>(work: (db: Db) => Promise<T>): Promise<T> {
+    return work(this);
+  }
+
   payments: Record<string, any> = {};
   invoices: Record<string, any> = {};
   refunds: Record<string, any> = {};
@@ -54,7 +58,7 @@ class FakeDb implements Db {
     } else if (text.startsWith('SELECT * FROM refunds')) {
       rows.push(...Object.values(this.refunds).filter((row) => row.payment_id === params[0] && row.merchant_id === params[1]));
     } else if (text.startsWith('SELECT COALESCE(SUM(amount_cents)')) {
-      const total = Object.values(this.refunds).filter((row) => row.payment_id === params[0] && row.status === params[1]).reduce((sum, row) => sum + Number(row.amount_cents), 0);
+      const total = Object.values(this.refunds).filter((row) => row.payment_id === params[0] && row.merchant_id === params[1] && row.status === params[2]).reduce((sum, row) => sum + Number(row.amount_cents), 0);
       rows.push({ total_cents: total });
     } else if (text.startsWith('INSERT INTO invoices')) {
       const [id, merchant_id, number, customer_name, customer_email, total_cents, line_items] = params;
@@ -76,7 +80,9 @@ class FakeDb implements Db {
     } else if (text.startsWith('INSERT INTO idempotency_keys')) {
       const [merchant_id, key, request_hash, response] = params;
       this.idempotency[`${merchant_id}:${key}`] = { merchant_id, key, request_hash, response: JSON.parse(String(response)), created_at: new Date() };
-    } else if (!text.startsWith('INSERT INTO ledger_entries')) {
+    } else if (!text.startsWith('INSERT INTO ledger_entries') &&
+      text !== 'SELECT pg_advisory_xact_lock(hashtextextended($1, 0))' &&
+      text !== 'SELECT id FROM payments WHERE id = $1 AND merchant_id = $2 FOR UPDATE') {
       throw new Error(`Unexpected SQL: ${text}`);
     }
     return { rows: rows as T[] };
@@ -140,8 +146,8 @@ describe('Warren API', () => {
     expect(Object.values(db.payments)[0]?.status).toBe('settled');
   });
 
-  it('creates a valid partial refund and reports the total', async () => {
-    const { app, auth } = setup();
+  it('replays a partial refund and reports its ID, payment status, and total', async () => {
+    const { app, db, auth } = setup();
     const created = await request(app).post('/payments').set(auth).set('Idempotency-Key', 'partial-create').send({
       amountCents: 1200,
       customer: { email: 'buyer@example.com' },
@@ -151,7 +157,22 @@ describe('Warren API', () => {
     const paymentId = created.body.id as string;
     const capture = await request(app).post(`/payments/${paymentId}/capture`).set(auth).set('Idempotency-Key', 'partial-capture').send({});
     expect(capture.status).toBe(200);
-    const response = await request(app).post(`/payments/${paymentId}/refunds`).set(auth).send({ amountCents: 500, reason: 'One returned item' });
+    const refundPath = `/payments/${paymentId}/refunds`;
+    const body = { amountCents: 500, reason: 'One returned item' };
+    const missingKey = await request(app).post(refundPath).set(auth).send(body);
+    expect(missingKey.status).toBe(400);
+    expect(missingKey.body.code).toBe('missing_idempotency_key');
+    const refund = (path = refundPath) => request(app).post(path).set(auth).set('Idempotency-Key', 'partial-refund').send(body);
+    const response = await refund();
+    const replay = await refund();
+    expect(replay.status).toBe(201);
+    expect(replay.body).toEqual(response.body);
+    expect((await refund(`/payments/${merchantId}/refunds`)).status).toBe(409);
+    const records = Object.values(db.refunds);
+    expect(records).toHaveLength(1);
+    expect(response.body.id).toBe(records[0]?.id);
+    expect(response.body.paymentStatus).toBe('partially_refunded');
+    expect(response.body.reason).toBe(body.reason);
     expect(response.status).toBe(201);
     expect(response.body.amountCents).toBe(500);
     expect(response.body.status).toBe('succeeded');
@@ -161,7 +182,7 @@ describe('Warren API', () => {
     expect(summary.body).toEqual({ paymentId, totalRefundedCents: 500, capturedCents: 1200 });
   });
 
-  it('rejects a partial amount above the captured payment', async () => {
+  it('rejects refunds above the remaining capture and marks an exact total refunded', async () => {
     const { app, db, auth } = setup();
     const created = await request(app).post('/payments').set(auth).set('Idempotency-Key', 'large-create').send({
       amountCents: 900,
@@ -172,9 +193,19 @@ describe('Warren API', () => {
     const paymentId = created.body.id as string;
     const capture = await request(app).post(`/payments/${paymentId}/capture`).set(auth).set('Idempotency-Key', 'large-capture').send({});
     expect(capture.status).toBe(200);
-    const response = await request(app).post(`/payments/${paymentId}/refunds`).set(auth).send({ amountCents: 901 });
-    expect(response.status).toBe(422);
-    expect(response.body.code).toBe('refund_exceeds_capture');
+    const refund = (key: string, amountCents: number) => request(app).post(`/payments/${paymentId}/refunds`).set(auth).set('Idempotency-Key', key).send({ amountCents });
+    const aboveCapture = await refund('above-capture', 901);
+    expect(aboveCapture.status).toBe(422);
+    expect(aboveCapture.body.code).toBe('refund_exceeds_capture');
     expect(Object.values(db.refunds)).toHaveLength(0);
+    expect((await refund('first-refund', 400)).status).toBe(201);
+    const aboveRemaining = await refund('above-remaining', 501);
+    expect(aboveRemaining.status).toBe(422);
+    expect(aboveRemaining.body.code).toBe('refund_exceeds_capture');
+    expect(Object.values(db.refunds)).toHaveLength(1);
+    const lastRefund = await refund('last-refund', 500);
+    expect(lastRefund.status).toBe(201);
+    expect(lastRefund.body.paymentStatus).toBe('refunded');
+    expect((await request(app).get(`/payments/${paymentId}`).set(auth)).body.status).toBe('refunded');
   });
 });

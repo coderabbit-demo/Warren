@@ -1,4 +1,4 @@
-import { cents } from '@warren/money';
+import { cents, type Cents } from '@warren/money';
 import type { Refund } from '@warren/payments-core';
 import type { Db } from '../db.js';
 
@@ -59,11 +59,11 @@ export class RefundsRepository {
     return result.rows.map(mapRefund);
   }
 
-  async sumForPayment(paymentId: string): Promise<number> {
+  async sumForPayment(paymentId: string, merchantId: string): Promise<Cents> {
     const result = await this.db.query<{ total_cents: number }>(
-      'SELECT COALESCE(SUM(amount_cents), 0) AS total_cents FROM refunds WHERE payment_id = $1 AND status = $2',
-      [paymentId, 'succeeded'],
+      'SELECT COALESCE(SUM(amount_cents), 0) AS total_cents FROM refunds WHERE payment_id = $1 AND merchant_id = $2 AND status = $3',
+      [paymentId, merchantId, 'succeeded'],
     );
-    return Number(result.rows[0]?.total_cents ?? 0);
+    return cents(Number(result.rows[0]?.total_cents ?? 0));
   }
 }

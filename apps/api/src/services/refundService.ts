@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { PaymentStatus, type Refund } from '@warren/payments-core';
+import { subtract } from '@warren/money';
+import { PaymentStatus, type Payment, type Refund } from '@warren/payments-core';
 import type { ProviderV1Client } from '@warren/payments-core';
 import type { Ledger } from '@warren/ledger';
 import {
@@ -35,6 +36,14 @@ export class RefundService {
         'invalid_payment_state',
       );
     }
+    const totalRefundedCents = await this.refunds.sumForPayment(paymentId, merchantId);
+    if (totalRefundedCents > 0) {
+      throw new RefundExceedsCaptureError(
+        paymentId,
+        totalRefundedCents + payment.capturedCents,
+        payment.capturedCents,
+      );
+    }
     await this.provider.refund(payment.providerChargeId, payment.capturedCents);
     const refund = await this.refunds.create({
       id: randomUUID(),
@@ -63,7 +72,7 @@ export class RefundService {
     paymentId: string,
     amountCents: number,
     reason?: string,
-  ): Promise<Refund> {
+  ): Promise<Refund & { paymentStatus: Payment['status'] }> {
     const payment = await this.payments.findByIdForMerchant(
       paymentId,
       merchantId,
@@ -87,10 +96,12 @@ export class RefundService {
         'invalid_refund_amount',
       );
     }
-    if (amountCents > payment.capturedCents) {
+    const totalRefundedCents = await this.refunds.sumForPayment(paymentId, merchantId);
+    const remainingCents = subtract(payment.capturedCents, totalRefundedCents);
+    if (amountCents > remainingCents) {
       throw new RefundExceedsCaptureError(
         paymentId,
-        amountCents,
+        totalRefundedCents + amountCents,
         payment.capturedCents,
       );
     }
@@ -103,7 +114,7 @@ export class RefundService {
       reason,
     });
     const nextStatus =
-      amountCents === payment.capturedCents
+      amountCents === remainingCents
         ? PaymentStatus.Refunded
         : PaymentStatus.PartiallyRefunded;
     await this.payments.setStatus(
@@ -118,7 +129,7 @@ export class RefundService {
       nextStatus,
       amountCents,
     );
-    return refund;
+    return { ...refund, paymentStatus: nextStatus };
   }
 
   async getRefundSummary(
@@ -134,7 +145,7 @@ export class RefundService {
       merchantId,
     );
     if (!payment) throw new NotFoundError('payment');
-    const totalRefundedCents = await this.refunds.sumForPayment(paymentId);
+    const totalRefundedCents = await this.refunds.sumForPayment(paymentId, merchantId);
     return {
       paymentId,
       totalRefundedCents,
