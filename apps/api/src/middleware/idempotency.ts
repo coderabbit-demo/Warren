@@ -6,10 +6,13 @@ import type { IdempotencyKeysRepository } from '../repositories/idempotencyKeys.
 export interface IdempotentResponse<T> { status: number; body: T; }
 
 export function makeWithIdempotency(repository: IdempotencyKeysRepository) {
-  return async function withIdempotency<T>(req: Request, handler: () => Promise<IdempotentResponse<T>>): Promise<IdempotentResponse<T>> {
+  return async function withIdempotency<T>(req: Request, handler: () => Promise<IdempotentResponse<T>>, requestPath?: string): Promise<IdempotentResponse<T>> {
     const key = req.header('idempotency-key');
     if (!key) throw new DomainError('Idempotency-Key header required', 400, 'missing_idempotency_key');
-    const hash = createHash('sha256').update(JSON.stringify(req.body ?? null)).digest('hex');
+    const requestBody = req.body ?? null;
+    const hash = createHash('sha256')
+      .update(JSON.stringify(requestPath === undefined ? requestBody : { requestPath, requestBody }))
+      .digest('hex');
     const saved = await repository.find(req.auth.merchantId, key);
     if (saved) {
       if (saved.request_hash !== hash) throw new ConflictError('Idempotency key reused with a different request');
